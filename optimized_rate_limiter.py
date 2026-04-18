@@ -302,7 +302,7 @@ class OptimizedTokenBucket:
         
         self._token_scaling = 1000000
         self._scaled_tokens = capacity * self._token_scaling
-        self._last_update_ns = time.time_ns()
+        self._last_update_ns = time.perf_counter_ns()
         
         self._lock = threading.Lock()
         self._lock_contention_count = 0
@@ -322,16 +322,16 @@ class OptimizedTokenBucket:
 
     def acquire(self, tokens: int = 1, timeout: float = 0.0) -> tuple:
         scaled_tokens_needed = tokens * self._token_scaling
-        deadline = time.time_ns() + int(timeout * 1e9) if timeout > 0 else None
+        deadline = time.perf_counter_ns() + int(timeout * 1e9) if timeout > 0 else None
         
         while True:
-            current_time_ns = time.time_ns()
+            current_time_ns = time.perf_counter_ns()
             if deadline and current_time_ns > deadline:
                 return False, 0.0
             
-            if not self._lock.acquire(blocking=True):
+            if not self._lock.acquire(blocking=False):
                 self._lock_contention_count += 1
-                continue
+                self._lock.acquire(blocking=True)
             
             try:
                 self._refill(current_time_ns)
@@ -370,7 +370,7 @@ class OptimizedTokenBucket:
 
     def get_available_tokens(self) -> float:
         with self._lock:
-            self._refill(time.time_ns())
+            self._refill(time.perf_counter_ns())
             return self._scaled_tokens / self._token_scaling
 
     def get_capacity(self) -> int:
@@ -541,11 +541,11 @@ class OptimizedAdaptiveRateLimiter:
         self._state_lock = threading.Lock()
 
     def acquire(self, tokens: int = 1, timeout: float = 0.0) -> bool:
-        start_time = time.time_ns()
+        start_time = time.perf_counter_ns()
         
         success, available = self._token_bucket.acquire(tokens, timeout)
         
-        latency_us = (time.time_ns() - start_time) / 1000
+        latency_us = (time.perf_counter_ns() - start_time) / 1000
         self._latency_stats.add(latency_us)
         
         if self._enable_metrics:

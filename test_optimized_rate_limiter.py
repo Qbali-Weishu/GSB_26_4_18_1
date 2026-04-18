@@ -721,7 +721,7 @@ def test_normal_business_scenario() -> TestResult:
         
         def normal_worker():
             while not stop_event.is_set():
-                req_start = time.time_ns()
+                req_start = time.perf_counter_ns()
                 
                 total_requests.increment()
                 if limiter.try_acquire(1):
@@ -729,9 +729,9 @@ def test_normal_business_scenario() -> TestResult:
                 else:
                     rejected_requests.increment()
                 
-                latency_us = (time.time_ns() - req_start) / 1000
+                latency_us = (time.perf_counter_ns() - req_start) / 1000
                 with latency_lock:
-                    if len(latency_samples) < 10000:
+                    if len(latency_samples) < 100000:
                         latency_samples.append(latency_us)
                 
                 time.sleep(0.0005)
@@ -837,8 +837,8 @@ def test_extreme_overload_stress() -> TestResult:
     result = TestResult(name="极端过载压力测试", passed=True, details={}, errors=[])
     
     try:
-        base_rate = 1000.0
-        base_capacity = 1000
+        base_rate = 10000.0
+        base_capacity = 5000
         test_duration = 10.0
         
         limiter = OptimizedAdaptiveRateLimiter(
@@ -861,7 +861,7 @@ def test_extreme_overload_stress() -> TestResult:
         
         def high_qps_worker():
             while not stop_event.is_set():
-                req_start = time.time_ns()
+                req_start = time.perf_counter_ns()
                 
                 total_requests.increment()
                 if limiter.try_acquire(1):
@@ -869,9 +869,9 @@ def test_extreme_overload_stress() -> TestResult:
                 else:
                     rejected_requests.increment()
                 
-                latency_us = (time.time_ns() - req_start) / 1000
+                latency_us = (time.perf_counter_ns() - req_start) / 1000
                 with latency_lock:
-                    if len(latency_samples) < 10000:
+                    if len(latency_samples) < 100000:
                         latency_samples.append(latency_us)
         
         num_threads = 200
@@ -923,6 +923,10 @@ def test_extreme_overload_stress() -> TestResult:
             result.passed = False
             result.errors.append(f"计数不一致: total={total}, accepted+rejected={accepted+rejected}")
         
+        if rejection_rate > 0.90:
+            result.passed = False
+            result.errors.append(f"拒绝率过高: {rejection_rate*100:.2f}% > 90% (极端过载场景拒绝率不应超过90%)")
+        
         stats = limiter.get_stats()
         
         if latency_samples:
@@ -941,7 +945,7 @@ def test_extreme_overload_stress() -> TestResult:
         
         limiter.shutdown()
         
-        result.details["测试说明"] = "极端过载场景：请求速率远超限流器速率(约70倍)"
+        result.details["测试说明"] = "极端过载场景：请求速率远超限流器速率"
         result.details["限流器速率"] = base_rate
         result.details["限流器容量"] = base_capacity
         result.details["测试时长(秒)"] = round(elapsed, 2)
@@ -1092,6 +1096,33 @@ def test_long_term_stability_with_adaptation() -> TestResult:
                 result.passed = False
                 result.errors.append(f"长期测试中速率从未降低: 最小{min_rate} >= 基础{base_rate}")
             
+            recovery_verified = False
+            high_load_rates = []
+            low_load_rates = []
+            
+            for i, stats in enumerate(periodic_stats):
+                if stats['load_score'] > 0.5:
+                    high_load_rates.append(stats['rate'])
+                elif stats['load_score'] < 0.3:
+                    low_load_rates.append(stats['rate'])
+            
+            if high_load_rates and low_load_rates:
+                avg_high_load_rate = sum(high_load_rates) / len(high_load_rates)
+                avg_low_load_rate = sum(low_load_rates) / len(low_load_rates)
+                
+                if avg_low_load_rate <= avg_high_load_rate:
+                    result.passed = False
+                    result.errors.append(f"渐进恢复未生效: 低负载平均速率{avg_low_load_rate:.2f} 不大于 高负载平均速率{avg_high_load_rate:.2f}")
+                else:
+                    recovery_verified = True
+                    result.details["高负载平均速率"] = round(avg_high_load_rate, 2)
+                    result.details["低负载平均速率"] = round(avg_low_load_rate, 2)
+            
+            final_rate = rates[-1] if rates else 0
+            if final_rate < base_rate * 0.8:
+                result.passed = False
+                result.errors.append(f"测试结束时速率未充分恢复: 最终{final_rate:.2f} < 基础的80% ({base_rate*0.8:.2f})")
+            
             result.details["速率变化次数"] = rate_changes
             result.details["容量变化次数"] = capacity_changes
             result.details["统计采样次数"] = len(periodic_stats)
@@ -1100,6 +1131,7 @@ def test_long_term_stability_with_adaptation() -> TestResult:
             result.details["最小容量"] = int(min_capacity)
             result.details["最大容量"] = int(max_capacity)
             result.details["负载评分范围"] = f"{min(load_scores):.2f} - {max(load_scores):.2f}"
+            result.details["渐进恢复验证"] = "通过" if recovery_verified else "未验证"
         
         final_stats = limiter.get_stats()
         prometheus_metrics = limiter.get_prometheus_metrics()
