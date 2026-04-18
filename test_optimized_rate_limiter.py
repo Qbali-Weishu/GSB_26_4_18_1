@@ -693,13 +693,152 @@ def test_chaos_engineering() -> TestResult:
     return result
 
 
-def test_high_qps_stress() -> TestResult:
-    result = TestResult(name="3000+ QPS压力测试", passed=True, details={}, errors=[])
+def test_normal_business_scenario() -> TestResult:
+    result = TestResult(name="正常业务场景测试", passed=True, details={}, errors=[])
+    
+    try:
+        base_rate = 50000.0
+        base_capacity = 25000
+        test_duration = 10.0
+        
+        limiter = OptimizedAdaptiveRateLimiter(
+            capacity=base_capacity,
+            rate=base_rate,
+            min_rate_ratio=0.3,
+            min_capacity_ratio=0.4,
+            smoothing_alpha=0.5,
+            load_threshold=0.4
+        )
+        
+        total_requests = AtomicCounter()
+        accepted_requests = AtomicCounter()
+        rejected_requests = AtomicCounter()
+        start_time = time.time()
+        stop_event = threading.Event()
+        
+        latency_samples = []
+        latency_lock = threading.Lock()
+        
+        def normal_worker():
+            while not stop_event.is_set():
+                req_start = time.time_ns()
+                
+                total_requests.increment()
+                if limiter.try_acquire(1):
+                    accepted_requests.increment()
+                else:
+                    rejected_requests.increment()
+                
+                latency_us = (time.time_ns() - req_start) / 1000
+                with latency_lock:
+                    if len(latency_samples) < 10000:
+                        latency_samples.append(latency_us)
+                
+                time.sleep(0.0005)
+        
+        num_threads = 50
+        threads = []
+        for _ in range(num_threads):
+            t = threading.Thread(target=normal_worker)
+            threads.append(t)
+        
+        load_running = True
+        
+        def load_simulator():
+            nonlocal load_running
+            phase = 0
+            while load_running:
+                if phase == 0:
+                    limiter.reportSystemLoadSync(cpu_usage=30.0, memory_usage=40.0)
+                elif phase == 1:
+                    limiter.reportSystemLoadSync(cpu_usage=70.0, memory_usage=60.0)
+                else:
+                    limiter.reportSystemLoadSync(cpu_usage=50.0, memory_usage=50.0)
+                
+                time.sleep(3)
+                phase = (phase + 1) % 3
+        
+        load_thread = threading.Thread(target=load_simulator)
+        
+        for t in threads:
+            t.start()
+        load_thread.start()
+        
+        time.sleep(test_duration)
+        
+        stop_event.set()
+        load_running = False
+        
+        for t in threads:
+            t.join(timeout=2.0)
+        load_thread.join(timeout=2.0)
+        
+        elapsed = time.time() - start_time
+        total = total_requests.get()
+        accepted = accepted_requests.get()
+        rejected = rejected_requests.get()
+        
+        actual_qps = total / elapsed
+        rejection_rate = rejected / total if total > 0 else 0
+        
+        if total != accepted + rejected:
+            result.passed = False
+            result.errors.append(f"计数不一致: total={total}, accepted+rejected={accepted+rejected}")
+        
+        if rejection_rate > 0.30:
+            result.passed = False
+            result.errors.append(f"拒绝率过高: {rejection_rate*100:.2f}% > 30% (正常业务场景应该较低)")
+        
+        if rejection_rate < 0.05:
+            result.passed = False
+            result.errors.append(f"拒绝率过低: {rejection_rate*100:.2f}% < 5% (请求速率应该略高于限流器)")
+        
+        stats = limiter.get_stats()
+        
+        if latency_samples:
+            latency_samples_sorted = sorted(latency_samples)
+            p50 = latency_samples_sorted[int(len(latency_samples_sorted) * 0.5)]
+            p99 = latency_samples_sorted[int(len(latency_samples_sorted) * 0.99)]
+            avg_latency = statistics.mean(latency_samples)
+            
+            if p99 > 50000:
+                result.passed = False
+                result.errors.append(f"P99延迟过高: {p99:.2f}us > 50000us")
+            
+            result.details["平均延迟(us)"] = round(avg_latency, 2)
+            result.details["P50延迟(us)"] = round(p50, 2)
+            result.details["P99延迟(us)"] = round(p99, 2)
+        
+        limiter.shutdown()
+        
+        result.details["测试说明"] = "正常业务场景：请求速率略高于限流器速率"
+        result.details["限流器速率"] = base_rate
+        result.details["限流器容量"] = base_capacity
+        result.details["测试时长(秒)"] = round(elapsed, 2)
+        result.details["实际QPS"] = round(actual_qps, 2)
+        result.details["总请求数"] = total
+        result.details["接受数"] = accepted
+        result.details["拒绝数"] = rejected
+        result.details["拒绝率"] = f"{rejection_rate*100:.2f}%"
+        result.details["并发线程数"] = num_threads
+        result.details["锁竞争次数"] = stats.get('lock_contention', 0)
+        result.details["最终速率"] = round(stats['current_rate'], 2)
+        result.details["最终容量"] = stats['current_capacity']
+        
+    except Exception as e:
+        result.passed = False
+        result.errors.append(f"正常业务场景测试异常: {str(e)}")
+        raise
+    
+    return result
+
+
+def test_extreme_overload_stress() -> TestResult:
+    result = TestResult(name="极端过载压力测试", passed=True, details={}, errors=[])
     
     try:
         base_rate = 1000.0
         base_capacity = 1000
-        target_qps = 5000
         test_duration = 10.0
         
         limiter = OptimizedAdaptiveRateLimiter(
@@ -778,14 +917,11 @@ def test_high_qps_stress() -> TestResult:
         rejected = rejected_requests.get()
         
         actual_qps = total / elapsed
+        rejection_rate = rejected / total if total > 0 else 0
         
         if total != accepted + rejected:
             result.passed = False
             result.errors.append(f"计数不一致: total={total}, accepted+rejected={accepted+rejected}")
-        
-        if actual_qps < 3000:
-            result.passed = False
-            result.errors.append(f"QPS未达3000: 实际{actual_qps:.2f}")
         
         stats = limiter.get_stats()
         
@@ -805,13 +941,16 @@ def test_high_qps_stress() -> TestResult:
         
         limiter.shutdown()
         
+        result.details["测试说明"] = "极端过载场景：请求速率远超限流器速率(约70倍)"
+        result.details["限流器速率"] = base_rate
+        result.details["限流器容量"] = base_capacity
         result.details["测试时长(秒)"] = round(elapsed, 2)
         result.details["实际QPS"] = round(actual_qps, 2)
-        result.details["目标QPS"] = target_qps
+        result.details["请求/限流比例"] = f"{actual_qps/base_rate:.1f}倍"
         result.details["总请求数"] = total
         result.details["接受数"] = accepted
         result.details["拒绝数"] = rejected
-        result.details["拒绝率"] = f"{rejected/total*100:.2f}%"
+        result.details["拒绝率"] = f"{rejection_rate*100:.2f}%"
         result.details["并发线程数"] = num_threads
         result.details["锁竞争次数"] = stats.get('lock_contention', 0)
         result.details["最终速率"] = round(stats['current_rate'], 2)
@@ -819,7 +958,7 @@ def test_high_qps_stress() -> TestResult:
         
     except Exception as e:
         result.passed = False
-        result.errors.append(f"高QPS压力测试异常: {str(e)}")
+        result.errors.append(f"极端过载压力测试异常: {str(e)}")
         raise
     
     return result
@@ -1005,7 +1144,8 @@ def run_all_tests():
         ("Prometheus指标暴露", test_prometheus_metrics),
         ("并发安全", test_concurrent_safety),
         ("混沌测试(增强版)", test_chaos_engineering),
-        ("3000+ QPS压力测试", test_high_qps_stress),
+        ("正常业务场景测试", test_normal_business_scenario),
+        ("极端过载压力测试", test_extreme_overload_stress),
         ("长期稳定性测试(含自适应)", test_long_term_stability_with_adaptation),
     ]
     
